@@ -8,6 +8,7 @@
 
 import { fork, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WorkerIpcCodec, type WorkerMessage, type InitPayload, type ExecutePayload, type ResultPayload } from './worker-ipc.js';
@@ -78,6 +79,7 @@ interface ActiveWorker {
   timeoutTimer: NodeJS.Timeout | null;
   resolve: (response: ExecuteResponse) => void;
   resolved: boolean;
+  stderrChunks: string[];
 }
 
 // ─── Supervisor ──────────────────────────────────────────────────────────────
@@ -108,9 +110,15 @@ export class ExecutorSupervisor extends EventEmitter {
 
     this.rssLimitKiB = (config.maxHeapMib ?? 384) * 1024;
 
-    // Worker script path — resolve .ts for dev, .js for prod.
-    this.workerScript = config.workerScript ??
-      path.resolve(__dirname, 'executor-worker.ts');
+    // Worker script: use .ts when __dirname points at TypeScript sources,
+    // .js when running from the compiled dist/ tree.
+    if (config.workerScript) {
+      this.workerScript = config.workerScript;
+    } else {
+      const tsPath = path.resolve(__dirname, 'executor-worker.ts');
+      const jsPath = path.resolve(__dirname, 'executor-worker.js');
+      this.workerScript = fs.existsSync(tsPath) ? tsPath : jsPath;
+    }
   }
 
   /**
@@ -204,9 +212,17 @@ export class ExecutorSupervisor extends EventEmitter {
         timeoutTimer,
         resolve,
         resolved: false,
+        stderrChunks: [],
       };
 
       this.workers.set(workerId, worker);
+
+      child.stderr?.on('data', (chunk: Buffer) => {
+        worker.stderrChunks.push(chunk.toString());
+      });
+      child.stdout?.on('data', (chunk: Buffer) => {
+        this.emit('workerLog', workerId, 'stdout', chunk.toString().trimEnd());
+      });
 
       child.on('message', (raw) => {
         try {
@@ -318,12 +334,14 @@ export class ExecutorSupervisor extends EventEmitter {
     // If code 0 and already resolved, this is a normal post-execute exit.
     if (worker.resolved) return;
 
+    const stderr = worker.stderrChunks.join('').trim();
+    const detail = stderr ? `\n--- stderr ---\n${stderr.slice(0, 2000)}` : '';
     this.resolveWorker(workerId, {
       requestId: worker.requestId,
       success: false,
       error: {
         code: signal ? 'WORKER_KILLED' : 'WORKER_CRASHED',
-        message: `Worker exited with code=${code}, signal=${signal}`,
+        message: `Worker exited with code=${code}, signal=${signal}${detail}`,
       },
       workerPid: worker.process.pid ?? undefined,
       durationMs: Date.now() - worker.startTime,
