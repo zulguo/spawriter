@@ -6,9 +6,9 @@ import {
 } from "./clear-policy.js";
 import { decidePopupRelocation, POPUP_SOURCE_TTL_MS } from "./popup-relocation.mjs";
 import { TrafficGovernor } from "./traffic-governor.js";
-import { TabUIState } from "./tab-ui-state.js";
+// TabUiState import removed — getTabUI was dead code with wrong constructor args.
 import { DebuggerLifecycle } from "./debugger-lifecycle.js";
-import { TransportV2 } from "./transport.js";
+// TransportV2 import removed — V2 not yet wired into bridge; loaded in offscreen.js only.
 
 (function () {
   "use strict";
@@ -23,25 +23,8 @@ import { TransportV2 } from "./transport.js";
   // Prevents console storms from flooding the offscreen/relay IPC.
   const trafficGovernor = new TrafficGovernor();
 
-  // Tab UI state manager — coalesced icon/title updates, dirty-diff tracking.
+  // Tab UI state — cleanup on tab removal.
   const tabUIStates = new Map();
-
-  function getTabUI(tabId) {
-    let ui = tabUIStates.get(tabId);
-    if (!ui) {
-      ui = new TabUIState(tabId, {
-        onIconUpdate: (icon) => {
-          chrome.action.setIcon({ tabId, path: icon }).catch(() => {});
-        },
-        onTitleUpdate: (markers) => {
-          const suffix = markers.length > 0 ? ` [${markers.join(",")}]` : "";
-          chrome.action.setTitle({ tabId, title: `spawriter${suffix}` }).catch(() => {});
-        },
-      });
-      tabUIStates.set(tabId, ui);
-    }
-    return ui;
-  }
 
   // Debugger lifecycle — single-flight attach/detach with CDP domain init.
   const debuggerLifecycles = new Map();

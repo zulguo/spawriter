@@ -18,38 +18,39 @@
  *     { type: "ws-state-change", state: "open"|"closed" }
  */
 
-// TransportV2 is now the default transport (per stability plan §16.7).
-// V2 provides credit-based flow control, envelope fencing, and backpressure.
-// Set USE_TRANSPORT_V2=false only for diagnostic fallback to raw JSON protocol.
-let USE_TRANSPORT_V2 = true;
+// V2 transport is available but not yet enabled — the relay currently
+// processes raw JSON (V1). Enable V2 only after both sides support the
+// handshake and credit-based flow control.
+let USE_TRANSPORT_V2 = false;
 let transportV2 = null;
 
-try {
-  // Dynamic import — the webpack build includes transport.js.
-  // If unavailable, fall back to v1 silently.
-  const { TransportV2: TV2 } = await import("../ai_bridge/transport.js");
-  transportV2 = new TV2({
-    keepaliveMs: 20000,
-    keepaliveTimeoutMs: 5000,
-    maxReconnectDelayMs: 30000,
-    baseReconnectDelayMs: 5000,
-  });
-  transportV2.onSend = (data) => {
-    if (ws?.readyState === WebSocket.OPEN) ws.send(data);
-  };
-  transportV2.onMessage = (envelope) => {
-    notifyServiceWorker({ type: "ws-message", payload: envelope.p });
-  };
-  transportV2.onReady = (gen) => {
-    log(`TransportV2 ready, generation ${gen}`);
-    notifyServiceWorker({ type: "ws-state-change", state: "open" });
-  };
-  transportV2.onDisconnect = (reason) => {
-    log(`TransportV2 disconnected: ${reason}`);
-  };
-} catch {
-  // TransportV2 not bundled — continue with v1.
-}
+(async () => {
+  try {
+    const { TransportV2: TV2 } = await import("./ai_bridge/transport.js");
+    transportV2 = new TV2({
+      keepaliveMs: 20000,
+      keepaliveTimeoutMs: 5000,
+      maxReconnectDelayMs: 30000,
+      baseReconnectDelayMs: 5000,
+    });
+    transportV2.onSend = (data) => {
+      if (ws?.readyState === WebSocket.OPEN) ws.send(data);
+    };
+    transportV2.onMessage = (envelope) => {
+      notifyServiceWorker({ type: "ws-message", payload: envelope.p });
+    };
+    transportV2.onReady = (gen) => {
+      log(`TransportV2 ready, generation ${gen}`);
+      notifyServiceWorker({ type: "ws-state-change", state: "open" });
+    };
+    transportV2.onDisconnect = (reason) => {
+      log(`TransportV2 disconnected: ${reason}`);
+    };
+    log("TransportV2 loaded (inactive — set USE_TRANSPORT_V2=true to enable)");
+  } catch {
+    // TransportV2 not bundled — continue with v1.
+  }
+})();
 
 const RELAY_PORT = "19989";
 const RELAY_URL = `ws://localhost:${RELAY_PORT}/extension`;
