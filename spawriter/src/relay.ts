@@ -109,6 +109,13 @@ interface ExtensionCmdPending {
 let extensionWs: WebSocket | null = null;
 const cdpClients = new Map<string, CDPClient>();
 const attachedTargets = new Map<string, AttachedTarget>();
+// Per-session download behavior (key = sessionId, not clientId, because
+// a client can reconnect but the session identity persists).
+const sessionDownloadBehavior = new Map<string, DownloadBehavior>();
+// Deferred ownership cleanup — grace period for debugger re-attachment.
+const OWNERSHIP_DETACH_GRACE_MS = 3000;
+const deferredOwnershipCleanups = new Map<number, ReturnType<typeof setTimeout>>();
+// Legacy global fallback for unbound clients (cleared on extension disconnect).
 let activeDownloadBehavior: DownloadBehavior | null = null;
 const pendingRequests = new Map<number, PendingRequest>();
 const pendingExtensionCmdRequests = new Map<number, ExtensionCmdPending>();
@@ -348,6 +355,7 @@ async function resetRelaySession(sessionId: string): Promise<void> {
     }
   }
   releaseAllTabs(sessionId);
+  sessionDownloadBehavior.delete(sessionId);
   sessionActivity.delete(sessionId);
   sessionToClientId.delete(sessionId);
   for (const [pwId, sid] of pwClientToSession) {
@@ -412,6 +420,9 @@ function resetBridgeState(reason: string): void {
   virtualToRealSession.clear();
   realToVirtualSessions.clear();
   activeDownloadBehavior = null;
+  sessionDownloadBehavior.clear();
+  for (const timer of deferredOwnershipCleanups.values()) clearTimeout(timer);
+  deferredOwnershipCleanups.clear();
 }
 
 function normalizeUrlHint(rawUrl: string): string | null {
@@ -1039,28 +1050,36 @@ function toPageDownloadParams(dl: DownloadBehavior): { behavior: string; downloa
 
 // Fire-and-forget: responses are intentionally not tracked since download
 // behavior is best-effort and extension CDP may reorder responses.
-function applyDownloadBehaviorToAllPages(dl: DownloadBehavior): void {
+// Scoped to session-owned tabs only. Unowned tabs are never configured.
+function applyDownloadBehaviorToSessionPages(dl: DownloadBehavior, sessionId: string): void {
   if (!isExtensionConnected()) return;
+  const ownedTabIds = new Set(getOwnedTabs(sessionId));
+  if (ownedTabIds.size === 0) return;
   const pageParams = toPageDownloadParams(dl);
   for (const target of attachedTargets.values()) {
-    if ((target.targetInfo?.type ?? 'page') === 'page') {
-      const relayId = nextExtensionRequestId++;
-      sendToExtension({
-        id: relayId,
-        method: 'forwardCDPCommand',
-        params: {
-          method: 'Page.setDownloadBehavior',
-          sessionId: target.sessionId,
-          params: pageParams,
-        },
-      });
-    }
+    if ((target.targetInfo?.type ?? 'page') !== 'page') continue;
+    if (target.tabId == null || !ownedTabIds.has(target.tabId)) continue;
+    const relayId = nextExtensionRequestId++;
+    sendToExtension({
+      id: relayId,
+      method: 'forwardCDPCommand',
+      params: {
+        method: 'Page.setDownloadBehavior',
+        sessionId: target.sessionId,
+        params: pageParams,
+      },
+    });
   }
 }
 
 function applyDownloadBehaviorToTarget(targetSessionId: string): void {
-  if (!isExtensionConnected() || !activeDownloadBehavior) return;
-  const pageParams = toPageDownloadParams(activeDownloadBehavior);
+  if (!isExtensionConnected()) return;
+  // Look up per-session behavior first, then fall back to global.
+  const target = attachedTargets.get(targetSessionId);
+  const ownerSession = target?.tabId != null ? getTabOwner(target.tabId) : undefined;
+  const dl = (ownerSession && sessionDownloadBehavior.get(ownerSession)) || activeDownloadBehavior;
+  if (!dl) return;
+  const pageParams = toPageDownloadParams(dl);
   const relayId = nextExtensionRequestId++;
   sendToExtension({
     id: relayId,
@@ -1112,12 +1131,24 @@ function handleServerCdpCommand(
         return true;
       }
 
-      activeDownloadBehavior = {
+      const dl: DownloadBehavior = {
         behavior: dlParams.behavior,
         downloadPath: dlParams.downloadPath,
       };
 
-      applyDownloadBehaviorToAllPages(activeDownloadBehavior);
+      // Store per-session and as global fallback.
+      const boundSessionId = pwClientToSession.get(clientId);
+      if (boundSessionId) {
+        sessionDownloadBehavior.set(boundSessionId, dl);
+        applyDownloadBehaviorToSessionPages(dl, boundSessionId);
+      } else {
+        // Unbound client — apply globally as legacy fallback.
+        activeDownloadBehavior = dl;
+        for (const target of attachedTargets.values()) {
+          if ((target.targetInfo?.type ?? 'page') !== 'page') continue;
+          applyDownloadBehaviorToTarget(target.sessionId);
+        }
+      }
 
       sendCdpResponse(clientId, { id, sessionId, result: {} });
       return true;
@@ -1385,6 +1416,17 @@ function handleExtensionMessage(data: Buffer) {
           log(`Ignoring child-target attach in session ${sessionId}: ${targetInfo?.type ?? '?'} ${targetInfo?.url ?? ''}`);
           return;
         }
+        // Cancel any deferred ownership cleanup — the tab re-attached before
+        // the grace period expired, so ownership survives.
+        if (incomingTabId != null) {
+          const pending = deferredOwnershipCleanups.get(incomingTabId);
+          if (pending) {
+            clearTimeout(pending);
+            deferredOwnershipCleanups.delete(incomingTabId);
+            log(`Cancelled deferred ownership cleanup for tab ${incomingTabId} (re-attached)`);
+          }
+        }
+
         for (const [existingSessionId, existing] of attachedTargets) {
           if (existing.tabId === incomingTabId && existingSessionId !== sessionId) {
             log(`Replacing stale target for tabId ${incomingTabId}: ${existingSessionId} → ${sessionId}`);
@@ -1479,12 +1521,26 @@ function handleExtensionMessage(data: Buffer) {
           const detachedTarget = attachedTargets.get(detachedSessionId);
           if (detachedTarget) detachedTargetId = buildTargetInfo(detachedTarget).targetId;
           if (detachedTarget?.tabId != null) {
-            const hadOwner = tabOwners.has(detachedTarget.tabId);
-            tabOwners.delete(detachedTarget.tabId);
-            if (hadOwner) {
-              log(`Ownership cleaned up for detached tab ${detachedTarget.tabId}`);
-              broadcastOwnershipEvent('Target.tabReleased', { tabId: detachedTarget.tabId, reason: 'tab-detached' });
-              sendOwnershipSnapshotToExtension('tab-detached');
+            // Defer ownership cleanup: the debugger may briefly disconnect
+            // and re-attach (cross-process nav, extension reconnect, Turnstile
+            // frame churn). If a re-attach for the same tabId arrives within
+            // the grace period, ownership survives. Only clear if the tab is
+            // still gone after the timer.
+            const detachedTabId = detachedTarget.tabId;
+            const ownerAtDetach = tabOwners.get(detachedTabId);
+            if (ownerAtDetach) {
+              const claimedAtDetach = ownerAtDetach.claimedAt;
+              deferredOwnershipCleanups.set(detachedTabId, setTimeout(() => {
+                deferredOwnershipCleanups.delete(detachedTabId);
+                // Only clear if still the same claim (no one reclaimed in between).
+                const current = tabOwners.get(detachedTabId);
+                if (current && current.claimedAt === claimedAtDetach) {
+                  tabOwners.delete(detachedTabId);
+                  log(`Ownership cleaned up for detached tab ${detachedTabId} (after grace period)`);
+                  broadcastOwnershipEvent('Target.tabReleased', { tabId: detachedTabId, reason: 'tab-detached' });
+                  sendOwnershipSnapshotToExtension('tab-detached');
+                }
+              }, OWNERSHIP_DETACH_GRACE_MS));
             }
           }
           attachedTargets.delete(detachedSessionId);
