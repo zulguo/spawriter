@@ -338,13 +338,31 @@ export class TrafficGovernor {
       return { forward: false, reason: 'global_rate_limited' };
     }
 
-    // Byte budget check (rough estimate without full stringify)
-    const estimatedBytes = this._estimateEventBytes(params);
+    // Trim stack BEFORE byte estimation — the budget should reflect
+    // what actually gets forwarded, not the original bloated payload.
+    let resultParams = params;
+    const maxFrames = isError ? MAX_STACK_FRAMES_ERROR : MAX_STACK_FRAMES_NORMAL;
+    if (params.stackTrace && params.stackTrace.callFrames?.length > maxFrames) {
+      resultParams = {
+        ...params,
+        stackTrace: trimStack(params.stackTrace, maxFrames),
+      };
+      this.metrics.stackTrimmed++;
+      tab.trimmed++;
+    }
+
+    // Byte budget check (uses trimmed payload).
+    const estimatedBytes = this._estimateEventBytes(resultParams);
     if (estimatedBytes > this.config.eventBytesMax) {
       this.metrics.byteLimited++;
       tab.dropped++;
       return { forward: false, reason: 'event_too_large' };
     }
+
+    // Decay byte budgets over time — prevents long sessions from permanently
+    // exhausting the cap after an early burst. Recovery rate: full budget
+    // replenishes in ~60 seconds of inactivity.
+    this._decayByteBudgets(now, tab);
 
     if (tab.bytesForwarded + estimatedBytes > tab.bytesCap) {
       this.metrics.byteLimited++;
@@ -358,24 +376,24 @@ export class TrafficGovernor {
       return { forward: false, reason: 'global_byte_cap' };
     }
 
-    // Trim stack for non-error repeated messages
-    let resultParams = params;
-    const maxFrames = isError ? MAX_STACK_FRAMES_ERROR : MAX_STACK_FRAMES_NORMAL;
-    if (params.stackTrace && params.stackTrace.callFrames?.length > maxFrames) {
-      resultParams = {
-        ...params,
-        stackTrace: trimStack(params.stackTrace, maxFrames),
-      };
-      this.metrics.stackTrimmed++;
-      tab.trimmed++;
-    }
-
     tab.bytesForwarded += estimatedBytes;
     this.globalBytesForwarded += estimatedBytes;
     tab.accepted++;
     this.metrics.forwarded++;
 
     return { forward: true, params: resultParams };
+  }
+
+  _decayByteBudgets(now, tab) {
+    const elapsed = now - (this._lastBudgetDecay ?? now);
+    if (elapsed < 1000) return; // Decay at most once per second
+    this._lastBudgetDecay = now;
+    // Linear decay: recover full budget in BUDGET_RECOVERY_SECONDS.
+    const BUDGET_RECOVERY_SECONDS = 60;
+    const tabDecay = (tab.bytesCap / BUDGET_RECOVERY_SECONDS) * (elapsed / 1000);
+    const globalDecay = (this.config.bytesGlobal / BUDGET_RECOVERY_SECONDS) * (elapsed / 1000);
+    tab.bytesForwarded = Math.max(0, tab.bytesForwarded - tabDecay);
+    this.globalBytesForwarded = Math.max(0, this.globalBytesForwarded - globalDecay);
   }
 
   _estimateEventBytes(params) {
