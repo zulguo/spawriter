@@ -86,6 +86,18 @@ describe('relay HTTP control plane', () => {
     const body = await res.json() as { isError: boolean; text: string };
     assert.equal(body.isError, true);
     assert.match(body.text, /No tab connected/i);
+
+    // Early-return failure must release active dedup tracking and expose guard diagnostics.
+    const diagRes = await fetch(`${base}/diagnostics`);
+    assert.equal(diagRes.status, 200);
+    const diag = await diagRes.json() as {
+      dedup: { active: number };
+      supervisor: { guard?: { maxProcesses: number } } | null;
+    };
+    assert.equal(diag.dedup.active, 0);
+    if (diag.supervisor) {
+      assert.equal(typeof diag.supervisor.guard?.maxProcesses, 'number');
+    }
   });
 
   it('gates /cli routes behind the token when SSPA_MCP_TOKEN is set', async () => {

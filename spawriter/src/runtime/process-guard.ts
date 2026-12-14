@@ -73,15 +73,40 @@ export class ProcessGuard {
   }
 
   /**
+   * Check whether a process can be registered without hitting capacity.
+   */
+  hasCapacity(id?: string): boolean {
+    if (id && this.processes.has(id)) return true;
+    if (this.processes.size < this.maxProcesses) return true;
+    for (const proc of this.processes.values()) {
+      if (proc.state === 'stopped' || proc.state === 'crashed' || proc.state === 'killed') {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Explicitly remove a tracked process and its epoch metadata.
+   */
+  unregister(id: string): boolean {
+    this.clearShutdownTimer(id);
+    this.nextEpoch.delete(id);
+    return this.processes.delete(id);
+  }
+
+  /**
    * Register a new process to be guarded.
    */
   register(id: string, pid: number): ManagedProcess {
-    if (this.processes.size >= this.maxProcesses) {
-      // Evict oldest stopped/crashed process.
+    if (!this.processes.has(id) && this.processes.size >= this.maxProcesses) {
+      // Evict oldest stopped/crashed/killed process.
       let evicted = false;
       for (const [eid, proc] of this.processes) {
         if (proc.state === 'stopped' || proc.state === 'crashed' || proc.state === 'killed') {
+          this.clearShutdownTimer(eid);
           this.processes.delete(eid);
+          this.nextEpoch.delete(eid);
           evicted = true;
           break;
         }
@@ -124,6 +149,10 @@ export class ProcessGuard {
   recordExit(id: string, exitCode: number | null, signal: string | null): void {
     const proc = this.processes.get(id);
     if (!proc) return;
+    if (proc.state === 'stopped' || proc.state === 'crashed' || proc.state === 'killed') {
+      this.clearShutdownTimer(id);
+      return;
+    }
 
     proc.stoppedMono = monoNowMs();
     proc.exitCode = exitCode;
@@ -258,6 +287,7 @@ export class ProcessGuard {
    */
   diagnostics(): {
     total: number;
+    maxProcesses: number;
     alive: number;
     stopping: number;
     stopped: number;
@@ -285,6 +315,7 @@ export class ProcessGuard {
     }
     return {
       total: this.processes.size,
+      maxProcesses: this.maxProcesses,
       alive,
       stopping,
       stopped,

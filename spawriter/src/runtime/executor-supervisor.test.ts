@@ -1,6 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { ExecutorSupervisor, type ExecuteRequest } from './executor-supervisor.js';
+import { ProcessGuard } from './process-guard.js';
+import { ResourceBudget } from './resource-budget.js';
 
 describe('ExecutorSupervisor', () => {
   it('creates with default config', () => {
@@ -108,6 +110,55 @@ describe('ExecutorSupervisor', () => {
     const samples = sup.getResourceSamples();
     assert.equal(samples.size, 0);
     sup.close();
+  });
+
+  it('exposes guard diagnostics and stops monitoring on close', async () => {
+    const sup = new ExecutorSupervisor({ maxProcesses: 12 });
+    sup.startMonitoring(1000);
+    const diag = sup.diagnostics() as {
+      monitoring: boolean;
+      exitingWorkers: number;
+      guard: { maxProcesses: number; total: number; alive: number };
+    };
+    assert.equal(diag.monitoring, true);
+    assert.equal(diag.exitingWorkers, 0);
+    assert.equal(diag.guard.maxProcesses, 12);
+    assert.equal(diag.guard.total, 0);
+
+    await sup.close();
+    const afterClose = sup.diagnostics() as { monitoring: boolean; closed: boolean };
+    assert.equal(afterClose.closed, true);
+    assert.equal(afterClose.monitoring, false);
+  });
+
+  it('does not leak budget when ProcessGuard is already at capacity', async () => {
+    const guard = new ProcessGuard({ maxProcesses: 1 });
+    const budget = new ResourceBudget({ maxWorkers: 10, maxActiveWorkers: 4 });
+    guard.register('external-1', 99999);
+    guard.markRunning('external-1');
+
+    const sup = new ExecutorSupervisor({ guard, budget, maxActive: 4 });
+    try {
+      // Repeat more times than maxActive to prove zero budget leakage.
+      for (let i = 0; i < 6; i++) {
+        const res = await sup.execute({
+          sessionId: 'sw-cap',
+          code: 'return 1;',
+          timeoutMs: 5000,
+          requestId: `cap-${i}`,
+          executeEpoch: i + 1,
+          state: {},
+          stateRevision: 0,
+        });
+        assert.equal(res.success, false);
+        assert.equal(res.error?.code, 'PROCESS_LIMIT');
+      }
+      assert.equal(budget.snapshot().workers.total, 0);
+      assert.equal(budget.snapshot().workers.active, 0);
+    } finally {
+      await sup.close();
+      guard.dispose();
+    }
   });
 });
 

@@ -130,9 +130,12 @@ export class RelayRuntime {
     this.budget = new ResourceBudget({
       maxWorkers: this.config.workerMax,
       maxActiveWorkers: this.config.workerActive,
+      workerHeapMiB: this.config.workerHeapMib,
+      globalBudgetMiB: this.config.workerGlobalBudgetMib,
       globalQueueLimit: this.config.globalQueueLimit,
       httpBodyBytes: this.config.httpBodyBytes,
       codePayloadBytes: this.config.codeBytes,
+      idleWorkerMs: this.config.workerIdleMs,
     });
 
     this.validator = new RequestValidator({
@@ -192,6 +195,7 @@ export class RelayRuntime {
     this.budget.reset();
     this.credentials.reset();
     this.domainLeases.reset();
+    this.processGuard.dispose();
   }
 
   // ─── Tab state ─────────────────────────────────────────────────────

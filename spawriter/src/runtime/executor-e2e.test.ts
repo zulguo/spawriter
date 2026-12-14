@@ -6,6 +6,16 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { ExecutorSupervisor } from './executor-supervisor.js';
+import { ProcessGuard } from './process-guard.js';
+import { ResourceBudget } from './resource-budget.js';
+
+async function waitUntil(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
 
 describe('Executor E2E (real child process)', () => {
   it('spawns a Worker and executes basic code', async () => {
@@ -136,6 +146,109 @@ describe('Executor E2E (real child process)', () => {
       assert.notEqual(results[0].workerPid, results[1].workerPid);
     } finally {
       await sup.close();
+    }
+  });
+
+  it('survives 25 consecutive executions without ProcessGuard or budget leaks (regression)', async () => {
+    const guard = new ProcessGuard({ maxProcesses: 20 });
+    const budget = new ResourceBudget({ maxWorkers: 10, maxActiveWorkers: 4 });
+    const sup = new ExecutorSupervisor({
+      maxActive: 4,
+      maxHeapMib: 128,
+      guard,
+      budget,
+    });
+
+    try {
+      const totalRuns = 25;
+      for (let i = 0; i < totalRuns; i++) {
+        const res = await sup.execute({
+          sessionId: 'sw-seq-25',
+          code: `return ${i} + 1;`,
+          timeoutMs: 15000,
+          requestId: `seq-${i}`,
+          executeEpoch: i + 1,
+          state: {},
+          stateRevision: i,
+        });
+        assert.equal(res.success, true, `run #${i + 1} failed: ${res.error?.code} ${res.error?.message}`);
+        assert.equal(res.value, i + 1);
+      }
+
+      // Wait for the final one-shot worker process to finish exiting.
+      await waitUntil(() => {
+        const g = guard.diagnostics();
+        const d = sup.diagnostics() as { exitingWorkers: number };
+        return g.alive === 0 && g.stopping === 0 && d.exitingWorkers === 0;
+      });
+
+      const diag = sup.diagnostics() as {
+        activeWorkers: number;
+        exitingWorkers: number;
+        totalSpawned: number;
+        guard: { total: number; alive: number; stopping: number; stopped: number; crashed: number };
+        budget: { workers: { total: number; active: number } };
+      };
+      assert.equal(diag.totalSpawned, totalRuns);
+      assert.equal(diag.activeWorkers, 0);
+      assert.equal(diag.exitingWorkers, 0);
+      assert.equal(diag.budget.workers.total, 0);
+      assert.equal(diag.budget.workers.active, 0);
+      assert.equal(diag.guard.alive, 0);
+      assert.equal(diag.guard.stopping, 0);
+      assert.equal(diag.guard.crashed, 0);
+      assert(diag.guard.total <= 20, `expected guard.total <= 20, got ${diag.guard.total}`);
+      assert.equal(diag.guard.stopped, diag.guard.total);
+      assert.equal(sup.getResourceSamples().size, 0);
+    } finally {
+      await sup.close();
+      guard.dispose();
+    }
+  });
+
+  it('cancelSession kills only the target session worker and releases budget', async () => {
+    const guard = new ProcessGuard({ maxProcesses: 10 });
+    const budget = new ResourceBudget({ maxWorkers: 10, maxActiveWorkers: 4 });
+    const sup = new ExecutorSupervisor({ maxActive: 4, maxHeapMib: 128, guard, budget });
+
+    try {
+      const stuckPromise = sup.execute({
+        sessionId: 'sw-cancel-target',
+        code: 'await new Promise((r) => setTimeout(r, 10000)); return "never";',
+        timeoutMs: 15000,
+        requestId: 'cancel-1',
+        executeEpoch: 1,
+        state: {},
+        stateRevision: 0,
+      });
+
+      const healthyPromise = sup.execute({
+        sessionId: 'sw-cancel-other',
+        code: 'await new Promise((r) => setTimeout(r, 250)); return "ok";',
+        timeoutMs: 15000,
+        requestId: 'cancel-2',
+        executeEpoch: 2,
+        state: {},
+        stateRevision: 0,
+      });
+
+      await waitUntil(() => (sup.diagnostics() as { activeWorkers: number }).activeWorkers === 2);
+
+      const cancelled = sup.cancelSession('sw-cancel-target');
+      assert.equal(cancelled, 1);
+
+      const [stuckRes, healthyRes] = await Promise.all([stuckPromise, healthyPromise]);
+      assert.equal(stuckRes.success, false);
+      assert.equal(stuckRes.error?.code, 'SESSION_RESET');
+      assert.equal(healthyRes.success, true);
+      assert.equal(healthyRes.value, 'ok');
+
+      await waitUntil(() => guard.diagnostics().alive === 0 && guard.diagnostics().stopping === 0);
+      assert.equal(budget.snapshot().workers.total, 0);
+      assert.equal(guard.diagnostics().alive, 0);
+    } finally {
+      await sup.close();
+      guard.dispose();
     }
   });
 });

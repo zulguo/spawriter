@@ -361,6 +361,7 @@ async function resetRelaySession(sessionId: string): Promise<void> {
   for (const [pwId, sid] of pwClientToSession) {
     if (sid === sessionId) pwClientToSession.delete(pwId);
   }
+  executorSupervisor?.cancelSession(sessionId);
   await relayExecutorManager.remove(sessionId);
 }
 
@@ -687,7 +688,7 @@ app.get('/diagnostics', (c) => {
     dedup: rt.dedupStats(),
     drain: rt.drainStatus(),
     workerIsolation: USE_WORKER_ISOLATION,
-    supervisor: executorSupervisor?.diagnostics() ?? null,
+    supervisor: getOrCreateSupervisor()?.diagnostics() ?? null,
     legacy: {
       tabOwners: tabOwners.size,
       sessions: sessionActivity.size,
@@ -721,6 +722,7 @@ app.post('/shutdown', (c) => {
     rt.startDrainWithId(`shutdown-${Date.now()}`);
   }
   setTimeout(() => {
+    void executorSupervisor?.close();
     rt.close();
     process.exit(0);
   }, 100);
@@ -1993,15 +1995,29 @@ startStaleSweep();
 // §9.1: "独立进程是必做交付" — Worker isolation is the production default.
 // Set USE_WORKER_ISOLATION=false only for diagnostic/development fallback.
 const USE_WORKER_ISOLATION = getEnv('USE_WORKER_ISOLATION', 'true') !== 'false';
-const executorSupervisor = USE_WORKER_ISOLATION
-  ? new ExecutorSupervisor({ relayPort: getRelayPort() })
-  : null;
-if (executorSupervisor) {
-  executorSupervisor.on('workerLog', (_id: string, _level: string, msg: string) => log(`[worker] ${msg}`));
-  executorSupervisor.on('workerKill', (id: string, reason: string) => error(`[worker] killed ${id}: ${reason}`));
-  log('Worker isolation enabled — each execute runs in a child process');
-}
+let executorSupervisor: ExecutorSupervisor | null = null;
 let workerEpochCounter = 0;
+
+function getOrCreateSupervisor(): ExecutorSupervisor | null {
+  if (!USE_WORKER_ISOLATION) return null;
+  if (!executorSupervisor) {
+    const rt = getOrCreateRuntime();
+    executorSupervisor = new ExecutorSupervisor({
+      relayPort: getRelayPort(),
+      maxActive: rt.config.workerActive,
+      maxWorkers: rt.config.workerMax,
+      idleTimeoutMs: rt.config.workerIdleMs,
+      maxHeapMib: rt.config.workerHeapMib,
+      globalBudgetMiB: rt.config.workerGlobalBudgetMib,
+      guard: rt.processGuard,
+      budget: rt.budget,
+    });
+    executorSupervisor.on('workerLog', (_id: string, _level: string, msg: string) => log(`[worker] ${msg}`));
+    executorSupervisor.on('workerKill', (id: string, reason: string) => error(`[worker] killed ${id}: ${reason}`));
+    log('Worker isolation enabled — each execute runs in a child process');
+  }
+  return executorSupervisor;
+}
 
 // ---------------------------------------------------------------------------
 // Stability module layer — RelayRuntime + Bridge
@@ -2052,6 +2068,15 @@ app.use('/cli/*', async (c, next) => {
 });
 
 app.post('/cli/execute', async (c) => {
+  let registeredRequestId: string | null = null;
+  let requestCompleted = false;
+  const completeRequestOnce = (outcome: string) => {
+    if (registeredRequestId && !requestCompleted) {
+      requestCompleted = true;
+      getOrCreateRuntime().completeRequest(registeredRequestId, outcome);
+    }
+  };
+
   try {
     const body = await c.req.json() as { sessionId: string; code: string; timeout?: number; cwd?: string };
 
@@ -2072,6 +2097,7 @@ app.post('/cli/execute', async (c) => {
     if (dedupResult === 'ALREADY_FINISHED') {
       return c.json({ text: 'This request was already completed.', images: [], screenshots: [], isError: true }, 409);
     }
+    registeredRequestId = requestId;
 
     const executor = relayExecutorManager.getOrCreate(body.sessionId, body.cwd);
     sessionActivity.set(body.sessionId, Date.now());
@@ -2164,7 +2190,8 @@ app.post('/cli/execute', async (c) => {
     };
 
     // §9.1: Worker isolation path — each execute in a child process.
-    if (executorSupervisor) {
+    const supervisor = getOrCreateSupervisor();
+    if (supervisor) {
       const epoch = ++workerEpochCounter;
 
       // Build tab info for the Worker to find the right page.
@@ -2188,12 +2215,12 @@ app.post('/cli/execute', async (c) => {
           : undefined,
         cwd: body.cwd,
       };
-      const workerResult = await executorSupervisor.execute(workerRequest);
+      const workerResult = await supervisor.execute(workerRequest);
       if (workerResult.success && workerResult.stateCandidate) {
         executor.setUserState(workerResult.stateCandidate);
       }
       if (activeTabId != null) touchClaim(activeTabId, body.sessionId);
-      rt.completeRequest(requestId, workerResult.success ? 'succeeded' : 'failed');
+      completeRequestOnce(workerResult.success ? 'succeeded' : 'failed');
 
       // Extract Playwright result format when available.
       const val = workerResult.value as Record<string, unknown> | undefined;
@@ -2223,12 +2250,15 @@ app.post('/cli/execute', async (c) => {
 
     if (activeTabId != null) touchClaim(activeTabId, body.sessionId);
 
-    rt.completeRequest(requestId, result.isError ? 'failed' : 'succeeded');
+    completeRequestOnce(result.isError ? 'failed' : 'succeeded');
     return c.json({ text: result.text, images: result.images, screenshots: result.screenshots, isError: result.isError });
   } catch (err: any) {
+    completeRequestOnce('failed');
     // Best-effort dedup cleanup; rt/requestId may not be defined if error was in body parsing.
     try { getOrCreateRuntime().sweepTerminal(); } catch { /* ok */ }
     return c.json({ text: err.message, images: [], screenshots: [], isError: true }, 500);
+  } finally {
+    completeRequestOnce('failed');
   }
 });
 

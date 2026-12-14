@@ -171,7 +171,40 @@ describe('ProcessGuard', () => {
         guard.register(`w-${i}`, 1000 + i);
         guard.markRunning(`w-${i}`);
       }
+      assert.equal(guard.hasCapacity('w-5'), false);
       assert.throws(() => guard.register('w-5', 2000), /capacity/);
+    });
+
+    it('cleans epoch metadata on eviction and unregister', () => {
+      for (let i = 0; i < 5; i++) {
+        guard.register(`w-${i}`, 1000 + i);
+        guard.markRunning(`w-${i}`);
+      }
+      guard.recordExit('w-0', 0, null);
+      assert.equal(guard.hasCapacity('w-5'), true);
+
+      // Evicts w-0 and clears its epoch entry.
+      guard.register('w-5', 2000);
+      assert.equal(guard.getProcess('w-0'), undefined);
+
+      // Unregister w-1 and verify re-registering starts fresh at epoch 1.
+      assert.equal(guard.unregister('w-1'), true);
+      assert.equal(guard.unregister('w-1'), false);
+      const fresh = guard.register('w-0', 3000);
+      assert.equal(fresh.epoch, 1);
+    });
+
+    it('recordExit is idempotent once terminal', () => {
+      guard.register('w-1', 1000);
+      guard.markRunning('w-1');
+      guard.initiateShutdown('w-1');
+      guard.recordExit('w-1', 0, null);
+      assert.equal(guard.getProcess('w-1')?.state, 'stopped');
+
+      // Subsequent duplicate exit call should not overwrite stopped state.
+      guard.recordExit('w-1', 1, 'SIGKILL');
+      assert.equal(guard.getProcess('w-1')?.state, 'stopped');
+      assert.equal(guard.getProcess('w-1')?.exitCode, 0);
     });
   });
 
@@ -186,6 +219,7 @@ describe('ProcessGuard', () => {
 
       const diag = guard.diagnostics();
       assert.equal(diag.total, 3);
+      assert.equal(diag.maxProcesses, 5);
       assert.equal(diag.alive, 1);
       assert.equal(diag.stopping, 1);
       assert.equal(diag.crashed, 1);
