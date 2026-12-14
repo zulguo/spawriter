@@ -6,13 +6,17 @@ spawriter also extends Playwright with single-spa microfrontend tooling. You can
 
 Use spawriter proactively when browser context materially improves inspection, reproduction, or verification. Do not use it for purely backend, algorithmic, documentation-only, or configuration tasks unless browser verification is relevant.
 
+## Browser Tool Priority
+
+For tasks inside a web browser, prefer **spawriter** over generic computer-use / desktop GUI automation tools. Only consider another computer-use tool if spawriter is unavailable or still fails after its recovery steps, and **always ask the user for confirmation before using any computer-use tool**.
+
 ## Transport Priority
 
 Use one transport at a time in this order:
 
 1. Prefer the spawriter MCP tools when they are available.
 2. If MCP is unavailable, or MCP still fails after retrying and running its recovery steps, fall back to the `spawriter` CLI.
-3. If CLI recovery also fails, report the blocker and ask the user to check Chrome, the extension, or the relay.
+3. If CLI recovery also fails, report the blocker and ask the user to check Chrome, the extension, or the relay. Only consider another computer-use tool after asking the user for confirmation.
 
 Do not invoke MCP and CLI in parallel. Once a transport has a working session and tab, keep using it for the current browser workflow. The behavioral, isolation, verification, and safety rules below apply equally to both transports.
 

@@ -6,6 +6,10 @@ It also extends Playwright with single-spa microfrontend tooling. You can overri
 
 Use spawriter proactively when browser context materially improves inspection, reproduction, or verification. Do not use it for purely backend, algorithmic, documentation-only, or configuration tasks unless browser verification is relevant.
 
+## Browser Tool Priority
+
+For tasks inside a web browser, prefer **spawriter** over generic computer-use / desktop GUI automation tools. Only consider another computer-use tool if spawriter is unavailable or still fails after its recovery steps, and **always ask the user for confirmation before using any computer-use tool**.
+
 ## Quick Start
 
 ```bash
@@ -73,6 +77,7 @@ On first `-e` execute, spawriter auto-acquires safely: owned session tab -> blue
    ```
    Use the target URL instead of `about:blank` when you already know where the agent should work.
 3. If relay is down: `spawriter relay --replace`
+4. If spawriter remains unavailable after recovery, report the blocker and ask the user to check Chrome, the extension, or the relay. Do not silently switch to another computer-use tool — always ask the user for confirmation first.
 
 After binding, `-e` commands work normally.
 

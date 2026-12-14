@@ -6,6 +6,10 @@ spawriter also extends Playwright with single-spa microfrontend tooling. You can
 
 Use these tools proactively when browser context materially improves inspection, reproduction, or verification. Do not use them for purely backend, algorithmic, documentation-only, or configuration tasks unless browser verification is relevant. Tool parameters are self-documented via MCP tool definitions; this file covers behavioral guidance and non-obvious details.
 
+## Browser Tool Priority
+
+For tasks inside a web browser, prefer **spawriter** over generic computer-use / desktop GUI automation tools. Only consider another computer-use tool if spawriter is unavailable or still fails after its recovery steps, and **always ask the user for confirmation before using any computer-use tool**.
+
 ## Tool Catalog (4 tools)
 
 - **`execute`** — Playwright JS code with spawriter extensions. Globals: `page`, `context`, `browser`, `state`, `navigate`, `ensureFreshRender`, `screenshot`, `screenshotWithLabels`, `snapshot`/`accessibilitySnapshot`, `interact`, `refToLocator`, `consoleLogs`, `getLatestLogs`, `clearAllLogs`, `networkLog`, `networkDetail`, `clearNetworkLog`, `networkIntercept`, `dbg`, `editor`, `browserFetch`, `storage`, `emulation`, `performance`, `cssInspect`, `pageContent`, `getPageMarkdown`, `getCleanHTML`, `waitForPageLoad`, `getReactSource`, `getReactComponentInfo`, `singleSpa`, `clearCacheAndReload`, `getCDPSession`, `resetPlaywright`, `require`, `import`
@@ -29,7 +33,7 @@ Never use the user's active/current tab, `/connect-active-tab`, unmanaged existi
 2. If your session already owns a tab, keep using it; do not reconnect just to navigate.
 3. Proactively call `tab { action: "connect", url: "target-url", create: true, session_id: "..." }` when you anticipate needing browser access. This may claim a blue-dot idle tab or create a new tab; it must not claim an unmanaged user tab.
 4. On `execute` error "No tab connected": call `tab { action: "connect", url: "about:blank", create: true, session_id: "..." }` first, then retry `execute`.
-5. On connection error: retry → `reset` + retry → ask user to check Chrome/extension/relay.
+5. On connection error: retry → `reset` + retry → ask user to check Chrome/extension/relay. Do not switch to another computer-use tool without asking the user for confirmation first.
 
 ## When to Proactively Use the Browser
 
