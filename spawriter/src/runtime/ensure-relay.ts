@@ -32,6 +32,7 @@ export async function ensureRelayServer(options?: {
     {
       stdio: 'ignore',
       detached: true,
+      windowsHide: true,
       env: { ...process.env, SSPA_MCP_PORT: String(port) },
     },
   );

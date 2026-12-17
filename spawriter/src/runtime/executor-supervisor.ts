@@ -239,7 +239,8 @@ export class ExecutorSupervisor extends EventEmitter {
           stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
           execArgv,
           env: workerEnv,
-        });
+          ...(process.platform === 'win32' && { windowsHide: true }),
+        } as Parameters<typeof fork>[2]);
 
         if (!child.pid) {
           failSpawn('SPAWN_FAILED', 'Failed to spawn worker process');

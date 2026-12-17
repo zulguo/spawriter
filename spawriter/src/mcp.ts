@@ -76,7 +76,7 @@ async function doStartRelay(): Promise<void> {
   try {
     const { spawn } = await import('child_process');
     const relayPath = path.join(__mcpDirname, 'relay.js');
-    relayServerProcess = spawn('node', [relayPath], { stdio: 'ignore', detached: true });
+    relayServerProcess = spawn('node', [relayPath], { stdio: 'ignore', detached: true, windowsHide: true });
     relayServerProcess.unref();
 
     for (let i = 0; i < 10; i++) {
